@@ -13,8 +13,11 @@ Results change with every run because ALL data is fetched live.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -116,10 +119,10 @@ GEO_WEIGHTS = {
 # Band widths: blended scores often sit in the high-20s–high-30s; slightly lower HIGH/CRITICAL
 # cutoffs yield a realistic tail in HIGH without labeling the whole portfolio CRITICAL.
 GEO_RISK_LEVELS = {
-    "LOW":      {"min": 0,  "max": 22},
-    "MEDIUM":   {"min": 22, "max": 32},
-    "HIGH":     {"min": 32, "max": 46},
-    "CRITICAL": {"min": 46, "max": 100.001},
+    "LOW":      {"min": 0,  "max": 50},
+    "MEDIUM":   {"min": 50, "max": 70},
+    "HIGH":     {"min": 70, "max": 80},
+    "CRITICAL": {"min": 80, "max": 100.001},
 }
 
 # Structural / concentration prior (0–100) blended with live feeds in blend_live_geo_score.
@@ -203,6 +206,97 @@ def _risk_level(score: float, levels: dict[str, dict[str, float]]) -> str:
         if bounds["min"] <= score < bounds["max"]:
             return name
     return "CRITICAL"
+
+
+def _geo_level_mode_from_config(config_dir: Any) -> str:
+    """absolute | cohort_percentile — from analytics/config/po_analytics_rules.json."""
+    if config_dir is None:
+        return "absolute"
+    try:
+        p = Path(config_dir) / "po_analytics_rules.json"
+        if not p.is_file():
+            return "absolute"
+        with open(p, encoding="utf-8") as f:
+            rules = json.load(f)
+        mode = str((rules.get("geopolitical_settings") or {}).get("level_assignment") or "absolute").strip().lower()
+        return mode if mode in ("absolute", "cohort_percentile") else "absolute"
+    except Exception:
+        return "absolute"
+
+
+def _cohort_quartile_levels(scores: pd.Series) -> list[str]:
+    """
+    Assign LOW/MEDIUM/HIGH/CRITICAL by rank quartiles (break ties with 'first').
+    When all scores are identical, falls back to absolute GEO_RISK_LEVELS per row.
+    """
+    s = pd.to_numeric(scores, errors="coerce")
+    idx = s.index.tolist()
+    valid_mask = s.notna()
+    n = int(valid_mask.sum())
+    out: list[str] = ["LOW"] * len(s)
+    if n == 0:
+        return out
+    if n == 1:
+        i = s.index[valid_mask][0]
+        pos = idx.index(i)
+        v = float(s.loc[i])
+        out[pos] = _risk_level(v, GEO_RISK_LEVELS)
+        return out
+    rk = s.rank(method="first", ascending=True)
+    vals = s.dropna().unique()
+    if len(vals) == 1:
+        v0 = float(vals[0])
+        lvl = _risk_level(v0, GEO_RISK_LEVELS)
+        for pos, row_i in enumerate(idx):
+            if bool(valid_mask.loc[row_i]):
+                out[pos] = lvl
+        return out
+    denom = float(n - 1)
+    for row_i in idx:
+        if not valid_mask.loc[row_i]:
+            continue
+        pos = idx.index(row_i)
+        r = float(rk.loc[row_i])
+        pr = (r - 1.0) / denom
+        if pr <= 0.25:
+            out[pos] = "LOW"
+        elif pr <= 0.5:
+            out[pos] = "MEDIUM"
+        elif pr <= 0.75:
+            out[pos] = "HIGH"
+        else:
+            out[pos] = "CRITICAL"
+    return out
+
+
+def apply_cohort_geo_levels_to_overview_rows(rows: list[dict], *, config_dir: Any) -> None:
+    """
+    After batch merge + live geo + backfill, reassign geopolitical_risk_level by cohort quartiles
+    when geopolitical_settings.level_assignment is cohort_percentile. Keeps UI/pipeline aligned
+    (absolute GEO_RISK_LEVELS from live/backfill would otherwise label almost everyone LOW).
+    """
+    if _geo_level_mode_from_config(config_dir) != "cohort_percentile":
+        return
+    valid_idx: list[int] = []
+    vals: list[float] = []
+    for i, row in enumerate(rows):
+        gs = row.get("geopolitical_risk_score")
+        if gs is None:
+            continue
+        try:
+            fv = float(gs)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(fv):
+            continue
+        valid_idx.append(i)
+        vals.append(fv)
+    if not vals:
+        return
+    s = pd.Series(vals)
+    level_list = _cohort_quartile_levels(s)
+    for j, row_i in enumerate(valid_idx):
+        rows[row_i]["geopolitical_risk_level"] = level_list[j]
 
 
 def _climate_baseline_risk(latitude: float) -> float:
@@ -513,7 +607,6 @@ def calculate_geopolitical_risk(
             "sm_country": country,
             **{k: round(v, 2) for k, v in components.items()},
             "geopolitical_risk_score": composite,
-            "geopolitical_risk_level": _risk_level(composite, GEO_RISK_LEVELS),
             "structural_geo_prior": prior,
             "geopolitical_live_component": live_c,
             "data_source": "LIVE_API_PLUS_STRUCTURAL_PRIOR",
@@ -524,6 +617,14 @@ def calculate_geopolitical_risk(
         })
 
     df = pd.DataFrame(rows)
+    mode = _geo_level_mode_from_config(config_dir)
+    if mode == "cohort_percentile":
+        df["geopolitical_risk_level"] = _cohort_quartile_levels(df["geopolitical_risk_score"])
+        logger.info("Geopolitical levels: cohort_percentile (quartiles on absolute scores)")
+    else:
+        df["geopolitical_risk_level"] = df["geopolitical_risk_score"].map(
+            lambda x: _risk_level(float(x), GEO_RISK_LEVELS) if pd.notna(x) else "LOW",
+        )
     logger.info(
         "Geopolitical risk (LIVE): %s",
         df["geopolitical_risk_level"].value_counts().to_dict(),

@@ -1010,10 +1010,13 @@ function PoOperationalMonthlyTrendChart({ refreshKey }: { refreshKey?: number })
                 <Tooltip
                   contentStyle={{ fontSize: 10 }}
                   labelFormatter={(label) => `Month ${label}`}
-                  formatter={(value: number, name: string) => {
-                    if (name === 'Total PO value' && value != null)
-                      return [new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value), name]
-                    return [value, name]
+                  formatter={(value, name) => {
+                    if (name === 'Total PO value' && value != null && value !== '')
+                      return [
+                        new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(Number(value)),
+                        String(name),
+                      ]
+                    return [value as number | string, String(name)]
                   }}
                 />
                 <Legend wrapperStyle={{ fontSize: 9 }} />

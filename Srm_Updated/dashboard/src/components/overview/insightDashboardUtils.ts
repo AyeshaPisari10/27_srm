@@ -1,26 +1,26 @@
 import type { CountryAggRow, RiskDist, SupplierRow } from '../../types/overview'
 
-export function normalizeLevel(raw: unknown): string {
+export function normalizeLevel(raw: unknown): keyof RiskDist | '' {
   if (raw == null || raw === '') return ''
   const s = String(raw).trim().toUpperCase()
-  if (['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(s)) return s
+  if (s === 'LOW' || s === 'MEDIUM' || s === 'HIGH' || s === 'CRITICAL') return s
   return ''
 }
 
 /** Aligned with analytics/config/financial_proxy_map.json risk_levels */
 const FIN_BANDS: { k: keyof RiskDist; lo: number; hi: number }[] = [
   { k: 'LOW', lo: 0, hi: 18 },
-  { k: 'MEDIUM', lo: 18, hi: 32 },
-  { k: 'HIGH', lo: 32, hi: 48 },
+  { k: 'MEDIUM', lo: 18, hi: 40 },
+  { k: 'HIGH', lo: 40, hi: 48 },
   { k: 'CRITICAL', lo: 48, hi: 100.001 },
 ]
 
 /** Aligned with analytics/geopolitical_risk.py GEO_RISK_LEVELS (fallback when level missing) */
 const GEO_BANDS: { k: keyof RiskDist; lo: number; hi: number }[] = [
-  { k: 'LOW', lo: 0, hi: 22 },
-  { k: 'MEDIUM', lo: 22, hi: 32 },
-  { k: 'HIGH', lo: 32, hi: 46 },
-  { k: 'CRITICAL', lo: 46, hi: 100.001 },
+  { k: 'LOW', lo: 0, hi: 50 },
+  { k: 'MEDIUM', lo: 50, hi: 70 },
+  { k: 'HIGH', lo: 70, hi: 80 },
+  { k: 'CRITICAL', lo: 80, hi: 100.001 },
 ]
 
 function levelFromScoreBands(score: number, bands: { k: keyof RiskDist; lo: number; hi: number }[]): keyof RiskDist {

@@ -74,7 +74,11 @@ from analytics import srm_scheduler  # noqa: E402
 from analytics import srm_store  # noqa: E402
 from analytics import supplier_risk_diff  # noqa: E402
 from analytics import warehouse_mirror  # noqa: E402
-from analytics.geopolitical_risk import GEO_RISK_LEVELS, GEO_WEIGHTS  # noqa: E402
+from analytics.geopolitical_risk import (  # noqa: E402
+    GEO_RISK_LEVELS,
+    GEO_WEIGHTS,
+    apply_cohort_geo_levels_to_overview_rows,
+)
 from analytics.risk_api import RiskEngine  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -940,6 +944,7 @@ def _build_overview(
             logger.info("Live fin/geo: updated %d rows (scope=%d)", live_applied, len(scope))
 
     _backfill_financial_geopolitical_levels(rows)
+    apply_cohort_geo_levels_to_overview_rows(rows, config_dir=_HERE / "analytics" / "config")
 
     all_classes = sorted({c for r in rows for c in r.get("material_classes", []) if c and str(c) != "nan"})
     all_subclasses = sorted({c for r in rows for c in r.get("material_subclasses", []) if c and str(c) != "nan"})
@@ -1209,12 +1214,52 @@ def supplier_po_forward_looking(supplier_id: str):
         months = 6
     po = engine._enriched_po
     if po is None or len(po) == 0:
-        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0})
+        return jsonify({
+            "supplier_id": sid,
+            "months": months,
+            "line_count": 0,
+            "distinct_po_count": 0,
+            "total_po_value": 0.0,
+            "po_dataset_summary": {
+                "all_time_line_count": 0,
+                "all_time_distinct_po_count": 0,
+                "all_time_total_po_value": 0.0,
+            },
+        })
     sub = po[po["supplier_id"].astype(str) == sid].copy()
     if sub.empty:
-        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0})
+        return jsonify({
+            "supplier_id": sid,
+            "months": months,
+            "line_count": 0,
+            "distinct_po_count": 0,
+            "total_po_value": 0.0,
+            "po_dataset_summary": {
+                "all_time_line_count": 0,
+                "all_time_distinct_po_count": 0,
+                "all_time_total_po_value": 0.0,
+            },
+        })
     if "po_due_date" not in sub.columns:
-        return jsonify({"supplier_id": sid, "months": months, "line_count": 0, "distinct_po_count": 0, "total_po_value": 0.0, "note": "no_po_due_date"})
+        po_ds: dict[str, Any] = {
+            "all_time_line_count": int(len(sub)),
+            "all_time_distinct_po_count": int(sub["po_number"].nunique()) if "po_number" in sub.columns and len(sub) else 0,
+            "all_time_total_po_value": round(
+                float(pd.to_numeric(sub.get("po_value"), errors="coerce").fillna(0).sum()) if "po_value" in sub.columns else 0.0,
+                2,
+            ),
+        }
+        if "material_code" in sub.columns and len(sub):
+            po_ds["distinct_material_codes"] = int(sub["material_code"].nunique())
+        return jsonify({
+            "supplier_id": sid,
+            "months": months,
+            "line_count": 0,
+            "distinct_po_count": 0,
+            "total_po_value": 0.0,
+            "note": "no_po_due_date",
+            "po_dataset_summary": po_ds,
+        })
     due = pd.to_datetime(sub["po_due_date"], errors="coerce")
     now = pd.Timestamp.now(tz=timezone.utc).normalize().tz_localize(None)
     end = now + pd.DateOffset(months=months)
@@ -1264,13 +1309,48 @@ def supplier_po_forward_looking(supplier_id: str):
             buckets[bname]["distinct_po_count"] = b_distinct
             buckets[bname]["total_po_value"] = round(bsum, 2)
 
-    mask_all = due.notna() & (due >= now) & (due <= end)
-    win_all = po.loc[mask_all]
+    # Portfolio-wide forward window (all suppliers): mask must align with full `po`, not `sub`.
+    due_full = pd.to_datetime(po["po_due_date"], errors="coerce")
+    mask_portfolio_fwd = due_full.notna() & (due_full >= now) & (due_full <= end)
+    win_all = po.loc[mask_portfolio_fwd]
     vals_all = pd.to_numeric(win_all.get("po_value"), errors="coerce") if "po_value" in win_all.columns else pd.Series(dtype=float)
     total_port = float(vals_all.sum()) if len(vals_all) else 0.0
     if math.isnan(total_port):
         total_port = 0.0
     pct_of_forward_portfolio = round(100.0 * total_val / total_port, 2) if total_port > 0 else None
+
+    # Full PO file profile for this supplier (po_data-derived) — impact narrative in alerts.
+    po_dataset_summary: dict[str, Any] = {
+        "all_time_line_count": int(len(sub)),
+        "all_time_distinct_po_count": int(sub["po_number"].nunique()) if "po_number" in sub.columns and len(sub) else 0,
+        "all_time_total_po_value": round(
+            float(pd.to_numeric(sub.get("po_value"), errors="coerce").fillna(0).sum()) if "po_value" in sub.columns else 0.0,
+            2,
+        ),
+    }
+    if "material_code" in sub.columns and len(sub):
+        po_dataset_summary["distinct_material_codes"] = int(sub["material_code"].nunique())
+    if "delivery_delay_days" in sub.columns and len(sub):
+        dd = pd.to_numeric(sub["delivery_delay_days"], errors="coerce")
+        po_dataset_summary["avg_delivery_delay_days"] = round(float(dd.mean()), 3) if dd.notna().any() else None
+    if "on_time_delivery" in sub.columns and len(sub):
+        ot = pd.to_numeric(sub["on_time_delivery"], errors="coerce")
+        if ot.notna().any():
+            po_dataset_summary["on_time_delivery_rate_pct"] = round(float(100.0 * ot.mean()), 2)
+    if "po_value" in sub.columns and len(sub):
+        pv = pd.to_numeric(sub["po_value"], errors="coerce")
+        if pv.notna().any() and float(pv.sum()) > 0:
+            top_m = (
+                sub.assign(_pv=pv.fillna(0.0))
+                .groupby("material_code", dropna=False)["_pv"]
+                .sum()
+                .sort_values(ascending=False)
+                .head(3)
+            )
+            po_dataset_summary["top_materials_by_value"] = [
+                {"material_code": str(k) if k is not None else "", "total_po_value": round(float(v), 2)}
+                for k, v in top_m.items()
+            ]
 
     return jsonify({
         "supplier_id": sid,
@@ -1283,6 +1363,7 @@ def supplier_po_forward_looking(supplier_id: str):
         "buckets": buckets,
         "portfolio_forward_po_value_total": round(total_port, 2),
         "pct_of_forward_portfolio_po_value": pct_of_forward_portfolio,
+        "po_dataset_summary": po_dataset_summary,
     })
 
 
@@ -1579,6 +1660,16 @@ def _load_methodology_dict() -> dict:
             "risk_levels": {k: dict(v) for k, v in GEO_RISK_LEVELS.items()},
             "composite_formula": "geopolitical_risk_score = Σ (component_score × GEO_WEIGHTS[component])",
             "components": geo_components,
+            **(
+                {
+                    "level_assignment": (rules.get("geopolitical_settings") or {}).get("level_assignment"),
+                    "level_assignment_description": (rules.get("geopolitical_settings") or {}).get(
+                        "level_assignment_description"
+                    ),
+                }
+                if isinstance(rules.get("geopolitical_settings"), dict)
+                else {}
+            ),
         },
         "dependency": {
             "overall_weight": ow_dep,
@@ -2360,24 +2451,236 @@ def ai_synthesize_alternates():
     return jsonify(_json_safe_for_response(result))
 
 
+def _merge_alert_variables_with_live(variables: dict, live_overview: dict | None) -> dict:
+    """Prefer live overview numbers so AI copy matches the dashboard."""
+    lo = live_overview if isinstance(live_overview, dict) else {}
+    out = dict(variables) if isinstance(variables, dict) else {}
+    pairs = [
+        ("overall", "overall_risk_score"),
+        ("performance", "performance_risk_score"),
+        ("financial", "financial_risk_score"),
+        ("geo", "geopolitical_risk_score"),
+        ("dependency", "dependency_risk_score"),
+    ]
+    for vk, lk in pairs:
+        raw = lo.get(lk)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            out[vk] = float(raw)
+        except (TypeError, ValueError):
+            pass
+    raw_sp = lo.get("spend_share_pct")
+    if raw_sp is not None and str(raw_sp).strip() != "":
+        try:
+            out["spend_share_pct"] = float(raw_sp)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _live_level(lo: dict, pillar_key: str, fallback_levels: dict) -> str:
+    m = {
+        "performance": "performance_risk_level",
+        "financial": "financial_risk_level",
+        "geo": "geopolitical_risk_level",
+        "dependency": "dependency_risk_level",
+        "overall": "overall_risk_level",
+    }
+    lk = m.get(pillar_key)
+    if lk:
+        v = str(lo.get(lk) or "").strip().upper()
+        if v:
+            return v
+    if pillar_key == "performance":
+        v = str(fallback_levels.get("performance") or fallback_levels.get("operational") or "").strip().upper()
+        return v
+    v = str(fallback_levels.get(pillar_key) or "").strip().upper()
+    return v
+
+
+def _format_authoritative_scores_for_prompt(sid: str, sname: str, merged: dict, lo: dict, levels: dict) -> str:
+    lines = [
+        f"Supplier: {sname} ({sid})",
+        "Use ONLY these figures when stating current risk (they match the dashboard overview):",
+    ]
+    ov = merged.get("overall")
+    if ov is not None:
+        olv = _live_level(lo, "overall", levels) or "CRITICAL"
+        lines.append(f"- Overall: {float(ov):.1f}/100 — {olv}")
+    for label, key in [
+        ("Performance (operational)", "performance"),
+        ("Financial", "financial"),
+        ("Geopolitical", "geo"),
+        ("Dependency", "dependency"),
+    ]:
+        s = merged.get(key)
+        if s is None:
+            continue
+        lv = _live_level(lo, key, levels)
+        band = lv if lv else "—"
+        lines.append(f"- {label}: {float(s):.1f}/100 — {band}")
+    sp = merged.get("spend_share_pct")
+    if sp is not None:
+        lines.append(f"- Spend share (filtered portfolio view): {float(sp):.2f}%")
+    return "\n".join(lines)
+
+
+def _format_stale_snapshot_for_prompt(variables: dict, levels: dict, driver: str) -> str:
+    """Alert-creation snapshot — LLM must not present these as current when live block exists."""
+    lines = [
+        "Values captured when the alert was first stored (historical only — do not repeat as “current” if authoritative block is present):",
+        f"- Overall: {variables.get('overall', 'N/A')}",
+        f"- Performance: {variables.get('performance', 'N/A')}, Financial: {variables.get('financial', 'N/A')}, "
+        f"Geopolitical: {variables.get('geo', 'N/A')}, Dependency: {variables.get('dependency', 'N/A')}",
+        f"- Primary driver (at creation): {driver or 'N/A'}",
+        f"- Levels (at creation): {json.dumps(levels)[:800]}",
+    ]
+    return "\n".join(lines)
+
+
+def _deterministic_alert_brief_detail(
+    sid: str,
+    sname: str,
+    variables: dict,
+    levels: dict,
+    driver: str,
+    trend_dir: str,
+    trend_change,
+    rule_id: str,
+    expr: str,
+    *,
+    live_overview: dict | None = None,
+) -> tuple[str, str]:
+    lo = live_overview if isinstance(live_overview, dict) else {}
+    merged = _merge_alert_variables_with_live(variables, lo)
+    overall = merged.get("overall")
+    top_label, top_score = None, None
+    ranked = []
+    for label, key in [
+        ("Dependency", "dependency"),
+        ("Financial", "financial"),
+        ("Performance", "performance"),
+        ("Geopolitical", "geo"),
+    ]:
+        s = merged.get(key)
+        if s is not None:
+            ranked.append((label, float(s)))
+    if ranked:
+        ranked.sort(key=lambda x: -x[1])
+        top_label, top_score = ranked[0]
+    olv = _live_level(lo, "overall", levels) or "CRITICAL"
+    spend = merged.get("spend_share_pct")
+    try:
+        spend_f = float(spend) if spend is not None else None
+    except (TypeError, ValueError):
+        spend_f = None
+
+    brief_parts = []
+    if overall is not None:
+        brief_parts.append(
+            f"{sname} ({sid}) is {olv} overall at {float(overall):.1f}/100 on the latest portfolio refresh."
+        )
+    else:
+        brief_parts.append(f"{sname} ({sid}) is in a critical alert state on the latest portfolio view.")
+    if top_label is not None and top_score is not None:
+        brief_parts.append(
+            f"The highest pillar right now is {top_label} at {top_score:.1f}/100."
+        )
+    if spend_f is not None:
+        brief_parts.append(f"Spend share in the current filtered portfolio: {spend_f:.2f}%.")
+    brief = " ".join(brief_parts)
+
+    parts = []
+    if overall is not None:
+        parts.append(
+            f"This alert reflects {sname} ({sid}) crossing into {olv} overall risk ({float(overall):.1f}/100). "
+            f"The system flags suppliers whose composite score sits in the CRITICAL band"
+            f"{' (rule hint: ' + expr[:120] + ')' if expr else ''}."
+        )
+    else:
+        parts.append(f"This alert reflects {sname} ({sid}) breaching a critical risk threshold.")
+
+    drv = str(driver or top_label or "").strip()
+    if drv:
+        mk = drv.lower()
+        if mk == "geopolitical":
+            mk = "geo"
+        ds = merged.get(mk)
+        if ds is None and top_score is not None:
+            ds = top_score
+        exp_map = {
+            "Dependency": "High concentration or dependency signals increase exposure if this source fails.",
+            "Financial": "Financial stress can affect order fulfillment and supplier viability.",
+            "Performance": "Operational issues (delivery, quality, fill) can disrupt the production plan.",
+            "Geopolitical": "Country-level disruption signals can affect logistics and continuity.",
+        }
+        ek = drv if drv in exp_map else (top_label or "")
+        explanation = exp_map.get(ek, "This pillar contributes strongly to overall risk.")
+        parts.append(
+            f"Primary concern area: {drv or top_label}"
+            f"{f' at {float(ds):.1f}/100' if ds is not None else ''}. {explanation}"
+        )
+
+    score_items = []
+    for label, key in [("Performance", "performance"), ("Financial", "financial"),
+                       ("Geopolitical", "geo"), ("Dependency", "dependency")]:
+        s = merged.get(key)
+        if s is None:
+            continue
+        lv = _live_level(lo, key, levels)
+        band = lv if lv else "—"
+        score_items.append(f"{label}: {float(s):.1f} ({band})")
+    if score_items:
+        parts.append("Current pillar scores (same as the risk breakdown chart): " + "; ".join(score_items) + ".")
+
+    if trend_dir and str(trend_dir).lower() != "unknown":
+        tc = ""
+        if trend_change is not None and trend_change != 0:
+            try:
+                tc = f" Change vs prior snapshot: {float(trend_change):+.1f} points."
+            except (TypeError, ValueError):
+                tc = ""
+        parts.append(f"Trend context from the alert record: {trend_dir}.{tc}")
+
+    if spend_f is not None:
+        parts.append(
+            f"Roughly {spend_f:.2f}% of spend in the filtered portfolio view is tied to this supplier — "
+            "mitigate with alternates and dual-sourcing where feasible."
+        )
+    else:
+        parts.append(
+            "If unaddressed, expect typical impacts: delays, expedites, and revenue-at-risk until alternates qualify."
+        )
+
+    parts.append(
+        f"Next step: review ranked alternates for {sid}, validate capacity and quality, and engage the supplier on a mitigation plan."
+        + (f" Rule reference: {rule_id}." if rule_id else "")
+    )
+
+    return brief, "\n\n".join(parts)
+
+
 @app.route("/api/ai/synthesize/alert", methods=["POST"])
 def ai_synthesize_alert():
     """
-    Generate a human-readable narrative for an alert's risk context.
-    Body: { "risk_context": {...}, "supplier_id": "V110", "supplier_name": "..." }
+    Brief + detailed narratives aligned with live overview when provided.
+    Body: { "risk_context": {...}, "supplier_id", "supplier_name", "live_overview": { ... } }
     """
     body = request.json or {}
     ctx = body.get("risk_context") or {}
+    if not isinstance(ctx, dict):
+        ctx = {}
     sid = str(body.get("supplier_id") or ctx.get("supplier_id") or "").strip()
     sname = str(body.get("supplier_name") or sid)
 
-    if not ctx:
-        return jsonify({"narrative": "No risk context available for this alert."})
-
     variables = ctx.get("variables") or ctx.get("scores_at_alert") or {}
+    if not isinstance(variables, dict):
+        variables = {}
     levels = ctx.get("risk_levels") or {}
+    if not isinstance(levels, dict):
+        levels = {}
     driver = ctx.get("primary_risk_driver") or ""
-    breakdown = ctx.get("pillar_breakdown") or {}
     trend_dir = ctx.get("trend_direction") or "unknown"
     trend_change = ctx.get("trend_risk_change")
     rule_id = ctx.get("rule_id") or ""
@@ -2388,163 +2691,78 @@ def ai_synthesize_alert():
     if not isinstance(live_overview, dict):
         live_overview = {}
 
-    if not azure_llm.llm_configured():
-        narrative = _build_deterministic_alert_narrative(
-            sid, sname, variables, levels, driver, breakdown,
-            trend_dir, trend_change, rule_id, expr, live_overview=live_overview,
+    merged = _merge_alert_variables_with_live(variables, live_overview)
+    has_live = bool(
+        live_overview
+        and any(
+            live_overview.get(k) is not None and str(live_overview.get(k)).strip() != ""
+            for k in (
+                "overall_risk_score",
+                "performance_risk_score",
+                "financial_risk_score",
+                "geopolitical_risk_score",
+                "dependency_risk_score",
+            )
         )
-        return jsonify({"narrative": narrative, "source": "deterministic"})
+    )
 
-    live_blob = ""
-    if live_overview:
-        live_blob = f"\n- Current live portfolio snapshot (latest refresh): {json.dumps(live_overview, default=str)[:3500]}"
+    if not ctx and not has_live:
+        return jsonify({"brief": "", "narrative": "No risk context available for this alert.", "source": "none"})
 
-    prompt = f"""You are a Senior Strategic Risk Analyst advising an executive procurement committee.
-Write a clear explanation of why supplier {sid} ({sname}) is in critical alert state. Use plain language.
+    auth_block = _format_authoritative_scores_for_prompt(sid, sname, merged, live_overview, levels)
+    stale = _format_stale_snapshot_for_prompt(variables, levels, str(driver))
 
-Context:
-- Rule triggered: {rule_id} (condition: {expr})
-- Overall risk score (from alert snapshot): {variables.get('overall', 'N/A')}/100
-- Primary risk driver: {driver}
-- Pillar scores: Performance={variables.get('performance', 'N/A')}, Financial={variables.get('financial', 'N/A')}, Geopolitical={variables.get('geo', 'N/A')}, Dependency={variables.get('dependency', 'N/A')}
-- Risk levels: {json.dumps(levels)}
-- Trend: {trend_dir} (change: {trend_change if trend_change is not None else 'no data'})
-- Alert summary field: {summary[:500] if summary else 'N/A'}{live_blob}
+    if not azure_llm.llm_configured():
+        brief, detail = _deterministic_alert_brief_detail(
+            sid, sname, variables, levels, str(driver),
+            str(trend_dir), trend_change, str(rule_id), str(expr),
+            live_overview=live_overview,
+        )
+        return jsonify({"brief": brief, "narrative": detail, "source": "deterministic"})
 
-Write 4-5 short paragraphs:
-1. WHY this alert fired — threshold / rule breach in simple terms
-2. What the primary driver means for supply continuity
-3. Pillar interpretation vs bands (LOW/MEDIUM/HIGH/CRITICAL as applicable)
-4. Potential loss / exposure if the situation is NOT addressed (use spend share % only as qualitative exposure if provided — no dollar claims without data)
-5. Concrete next steps for procurement
+    user_prompt = f"""Write two parts (the app will ask for section markers after this block):
+- Brief: 2–3 short sentences for executives. Use ONLY the authoritative scores for any numeric claim.
+- Detail: 4–6 short paragraphs (plain text, no markdown tables). Same number discipline. Explain rule/trend using context below without contradicting authoritative scores.
 
-No JSON, no code."""
+{auth_block}
+
+STALE ALERT SNAPSHOT (historical — when live scores are present above, do NOT present these as current):
+{stale}
+
+Additional context:
+- Rule / id: {rule_id}
+- Condition (if any): {expr[:400]}
+- Trend (from alert metadata): {trend_dir} (delta vs prior snapshot: {trend_change if trend_change is not None else "n/a"})
+- Alert summary field (may be outdated): {(summary[:500] if summary else "N/A")}
+
+If authoritative block lists spend share, cite it to two decimal places to match the dashboard."""
+
+    system_msg = (
+        "You are a Senior Strategic Risk Analyst. "
+        "When authoritative current scores are provided, every risk number in brief and detail MUST match them — "
+        "never copy numbers from the stale snapshot section as current. "
+        "Do not invent PO dollar amounts. Be concise and actionable."
+    )
 
     try:
-        system_msg = (
-            "You are a Senior Strategic Risk Analyst. Be precise, non-alarmist, and actionable. "
-            "Do not invent financial figures; use only numbers from the context."
-        )
-        narrative = azure_llm.chat_completion(system_msg, prompt, temperature=0.3)
-        if not narrative.strip():
-            raise ValueError("Empty LLM response")
-        return jsonify({"narrative": narrative.strip(), "source": "llm"})
+        obj = azure_llm.synthesize_alert_brief_detail_json(system=system_msg, user=user_prompt)
+        brief = str(obj.get("brief") or "").strip()
+        detail = str(obj.get("detail") or obj.get("narrative") or "").strip()
+        if not detail and brief:
+            detail = brief
+        if not brief and detail:
+            brief = detail.split("\n")[0][:500]
+        if not detail:
+            raise ValueError("empty detail")
+        return jsonify({"brief": brief, "narrative": detail, "source": "llm"})
     except Exception:
         logger.exception("LLM alert narrative failed, using deterministic fallback")
-        narrative = _build_deterministic_alert_narrative(
-            sid, sname, variables, levels, driver, breakdown,
-            trend_dir, trend_change, rule_id, expr, live_overview=live_overview,
+        brief, detail = _deterministic_alert_brief_detail(
+            sid, sname, variables, levels, str(driver),
+            str(trend_dir), trend_change, str(rule_id), str(expr),
+            live_overview=live_overview,
         )
-        return jsonify({"narrative": narrative, "source": "deterministic"})
-
-
-def _build_deterministic_alert_narrative(
-    sid: str, sname: str, variables: dict, levels: dict,
-    driver: str, breakdown: dict, trend_dir: str,
-    trend_change, rule_id: str, expr: str,
-    *,
-    live_overview: dict | None = None,
-) -> str:
-    overall = variables.get("overall")
-    parts = []
-
-    parts.append(
-        f"This alert was triggered because {sname} ({sid}) has an overall risk score of "
-        f"{overall:.1f} out of 100, which exceeds the critical threshold"
-        f"{' of ' + expr.split('>=')[-1].strip() if '>=' in expr else ''}. "
-        f"The system automatically flags suppliers whose composite risk score crosses into the CRITICAL band."
-        if overall is not None else
-        f"This alert was triggered because {sname} ({sid}) breached a critical risk threshold."
-    )
-
-    if driver:
-        driver_score = variables.get(driver.lower(), variables.get("dependency"))
-        explanation = {
-            "Dependency": "This means the organization has high supply concentration risk with this vendor — "
-                          "they may be a sole source for critical materials, have volatile spend patterns, "
-                          "or long lead times that make switching difficult.",
-            "Financial": "This indicates the vendor shows signs of financial stress — "
-                         "high debt levels, weak liquidity, or declining profitability that could "
-                         "affect their ability to fulfill orders reliably.",
-            "Performance": "This means the vendor has operational issues — late deliveries, quality "
-                           "deviations, low fill rates, or high rejection rates on purchase orders.",
-            "Geopolitical": "This reflects elevated country-level risks — war / conflict headlines, "
-                            "natural disaster exposure, earthquake zones, or severe weather patterns "
-                            "affecting the supplier's operating region.",
-        }.get(driver, f"The {driver} pillar is the strongest contributor to the overall risk score.")
-
-        parts.append(
-            f"The primary risk driver is {driver}"
-            f"{f' at {driver_score:.1f}/100' if driver_score is not None else ''}. "
-            f"{explanation}"
-        )
-
-    score_items = []
-    for label, key in [("Performance", "performance"), ("Financial", "financial"),
-                       ("Geopolitical", "geo"), ("Dependency", "dependency")]:
-        s = variables.get(key)
-        lv = levels.get(label.lower(), levels.get(key, ""))
-        if s is not None:
-            band = lv.upper() if lv else ("CRITICAL" if s >= 34 else "HIGH" if s >= 31.25 else "MEDIUM" if s >= 22 else "LOW")
-            score_items.append(f"{label}: {s:.1f} ({band})")
-    if score_items:
-        parts.append(f"Pillar breakdown — {', '.join(score_items)}.")
-
-    if trend_dir and trend_dir != "unknown":
-        trend_text = f"The risk trend is currently {trend_dir}"
-        if trend_change is not None and trend_change != 0:
-            trend_text += f" with a change of {trend_change:+.1f} points since the last snapshot"
-        trend_text += "."
-        parts.append(trend_text)
-
-    if live_overview:
-        lo_parts = []
-        for k, lab in [
-            ("overall_risk_score", "Live overall"),
-            ("financial_risk_score", "Live financial"),
-            ("geopolitical_risk_score", "Live geopolitical"),
-            ("dependency_risk_score", "Dependency"),
-            ("performance_risk_score", "Performance"),
-            ("spend_share_pct", "Spend share %"),
-        ]:
-            v = live_overview.get(k)
-            if v is not None and str(v).strip() != "":
-                try:
-                    lo_parts.append(f"{lab}: {float(v):.2f}" if isinstance(v, (int, float)) else f"{lab}: {v}")
-                except (TypeError, ValueError):
-                    lo_parts.append(f"{lab}: {v}")
-        if lo_parts:
-            parts.append(
-                "Latest portfolio refresh (live where applicable): " + "; ".join(lo_parts) + "."
-            )
-
-    spend = None
-    if live_overview:
-        try:
-            s = live_overview.get("spend_share_pct")
-            spend = float(s) if s is not None and str(s).strip() != "" else None
-        except (TypeError, ValueError):
-            spend = None
-    if spend is not None:
-        parts.append(
-            f"If unaddressed, roughly {spend:.1f}% of spend share in the current filtered view is exposed to this "
-            f"supplier's failure mode — translating to potential line stoppage or expedite costs until alternates are qualified."
-        )
-    else:
-        parts.append(
-            "If unaddressed, typical impacts include production delays, expedited freight, and revenue-at-risk until "
-            "alternate sourcing is qualified or the focal supplier recovers."
-        )
-
-    parts.append(
-        f"Recommended action: Review alternate suppliers for {sid} and consider "
-        f"dual-sourcing strategies to reduce exposure. Prioritize reviewing the "
-        f"{driver.lower()} risk factors and engage the supplier on mitigation plans."
-        if driver else
-        f"Recommended action: Review this supplier's risk profile and consider mitigation strategies."
-    )
-
-    return "\n\n".join(parts)
+        return jsonify({"brief": brief, "narrative": detail, "source": "deterministic"})
 
 
 @app.route("/api/ai/synthesize/risk", methods=["POST"])

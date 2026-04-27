@@ -180,9 +180,9 @@
     "lead_time_multiplier": 1.5,
     "risk_levels": {
       "LOW":      { "min": 0,  "max": 16 },
-      "MEDIUM":   { "min": 16, "max": 26 },
-      "HIGH":     { "min": 26, "max": 34 },
-      "CRITICAL": { "min": 34, "max": 100.001 }
+      "MEDIUM":   { "min": 16, "max": 35 },
+      "HIGH":     { "min": 35, "max": 50 },
+      "CRITICAL": { "min": 50, "max": 100.001 }
     }
   },
   "overall_risk": {
@@ -199,6 +199,10 @@
       "HIGH":     { "min": 31.25,"max": 34 },
       "CRITICAL": { "min": 34,   "max": 100.001 }
     }
+  },
+  "geopolitical_settings": {
+    "level_assignment": "cohort_percentile",
+    "level_assignment_description": ""
   },
   "rules": [
     {

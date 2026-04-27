@@ -17,6 +17,16 @@ interface MethodologyRiskConfig {
   risk_levels?: Record<string, { min: number; max: number }>
 }
 
+const RISK_LEVEL_ORDER = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] as const
+
+function formatRiskThresholdRange(range: { min: number; max: number }): string {
+  const lo = Number(range.min)
+  const hi = range.max >= 99.5 ? 100 : Number(range.max)
+  const loStr = Number.isInteger(lo) ? String(lo) : lo.toFixed(1).replace(/\.0$/, '')
+  const hiStr = Number.isInteger(hi) ? String(hi) : hi.toFixed(1).replace(/\.0$/, '')
+  return `${loStr}–${hiStr}`
+}
+
 export default function MethodologyPanel({
   methodology,
   activeRisk,
@@ -30,6 +40,13 @@ export default function MethodologyPanel({
 
   const components = config.components ?? []
   const levels = config.risk_levels ?? {}
+  const levelAssignment = String(
+    (config as { level_assignment?: string }).level_assignment || '',
+  ).toLowerCase()
+  const levelNote: string =
+    typeof (config as { level_assignment_description?: string }).level_assignment_description === 'string'
+      ? String((config as { level_assignment_description?: string }).level_assignment_description || '')
+      : ''
   const hasFormulaCol = components.some((c) => (c as { formula?: string; expression?: string }).formula || (c as { expression?: string }).expression)
   const hasMeaningCol = components.some((c) => Boolean((c as MethodologyComponent).meaning?.trim()))
 
@@ -126,12 +143,29 @@ export default function MethodologyPanel({
             <div>
               <p className="text-xs text-gray-400 uppercase tracking-wider font-semibold mb-2">Risk Thresholds</p>
               <div className="flex gap-2 flex-wrap">
-                {Object.entries(levels).map(([lv, range]) => (
-                  <span key={lv} className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${lvStyle(lv)}`}>
-                    {lv}: {range.min}–{range.max}
-                  </span>
-                ))}
+                {RISK_LEVEL_ORDER.filter((lv) => lv in levels).map((lv) => {
+                  const range = levels[lv]!
+                  return (
+                    <span key={lv} className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${lvStyle(lv)}`}>
+                      {lv}: {formatRiskThresholdRange(range)}
+                    </span>
+                  )
+                })}
               </div>
+              {levelAssignment === 'cohort_percentile' && activeRisk === 'geopolitical' ? (
+                <p className="mt-2 text-xs text-amber-900/90 leading-relaxed bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
+                  <span className="font-semibold">How labels are assigned:</span> this deployment uses{' '}
+                  <span className="font-mono text-[11px]">cohort_percentile</span> — each supplier’s LOW/MEDIUM/HIGH/CRITICAL
+                  badge is based on <strong>rank within the current portfolio refresh</strong> (quartiles), not the numeric
+                  cutoffs above. The 0–100 <strong>score</strong> is still the same live composite (see code:{' '}
+                  <span className="font-mono text-[10px]">GEO_RISK_LEVELS</span> maps score→level only when{' '}
+                  <span className="font-mono text-[11px]">level_assignment</span> is{' '}
+                  <span className="font-mono text-[11px]">absolute</span>).
+                </p>
+              ) : null}
+              {levelNote.trim() ? (
+                <p className="mt-2 text-xs text-gray-600 leading-relaxed">{levelNote.trim()}</p>
+              ) : null}
             </div>
           )}
         </div>

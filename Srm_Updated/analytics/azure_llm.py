@@ -192,13 +192,38 @@ def _rest_azure_chat_completions(**kwargs: Any) -> Any:
 
 def _parse_json_object(text: str) -> dict[str, Any]:
     text = (text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```\s*$", "", text)
+        text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         m = re.search(r"\{[\s\S]*\}", text)
         if m:
-            return json.loads(m.group(0))
+            blob = m.group(0)
+            try:
+                return json.loads(blob)
+            except json.JSONDecodeError:
+                # Model sometimes emits raw control chars inside JSON strings — illegal in strict JSON.
+                repaired = re.sub(r"[\x00-\x1f]+", " ", blob)
+                return json.loads(repaired)
         raise
+
+
+def _parse_brief_detail_markers(text: str) -> dict[str, str]:
+    """Parse ===BRIEF=== / ===DETAIL=== sections (avoids fragile JSON with multiline strings)."""
+    t = (text or "").strip()
+    up, dn = "===BRIEF===", "===DETAIL==="
+    if up not in t or dn not in t:
+        return {}
+    i = t.index(up) + len(up)
+    j = t.index(dn)
+    brief = t[i:j].strip()
+    detail = t[j + len(dn) :].strip()
+    if len(brief) < 8 or len(detail) < 24:
+        return {}
+    return {"brief": brief, "detail": detail}
 
 
 def _chat_json(messages: list[dict[str, Any]], *, temperature: float = 0.35) -> dict[str, Any]:
@@ -239,6 +264,60 @@ def classify_intent_json(system: str, user: str) -> dict[str, Any]:
         {"role": "user", "content": user},
     ]
     return _chat_json(messages, temperature=0.05)
+
+
+def synthesize_alert_brief_detail_json(*, system: str, user: str) -> dict[str, Any]:
+    """
+    Alert expanded panel: brief + detail prose. Uses section markers (not JSON) so multiline
+    detail cannot break json.loads; avoids response_format quirks on some Azure SDK builds.
+    """
+    if not llm_configured():
+        raise RuntimeError("Azure OpenAI not configured")
+    form = """
+
+Output using EXACTLY these markers and no text before the first line:
+===BRIEF===
+<2–3 sentences, plain English, single paragraph only>
+===DETAIL===
+<4–6 short paragraphs; separate paragraphs with one blank line>
+"""
+    client, err = _client()
+    if not client:
+        raise RuntimeError(err or "Azure OpenAI not configured")
+    deployment = deployment_name()
+    sys2 = (
+        system
+        + " You must use the ===BRIEF=== and ===DETAIL=== section markers exactly as specified."
+    )
+    resp = _safe_chat_completions_create(
+        client,
+        model=deployment,
+        messages=[
+            {"role": "system", "content": sys2},
+            {"role": "user", "content": user + form},
+        ],
+        temperature=0.25,
+    )
+    raw = (resp.choices[0].message.content or "").strip()
+    parsed = _parse_brief_detail_markers(raw)
+    if parsed.get("brief") and parsed.get("detail"):
+        return parsed
+    # Last resort: compact JSON (often fails if model inserts raw newlines in strings).
+    try:
+        return _chat_json(
+            [
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": user
+                    + '\n\nReturn ONLY compact JSON: {"brief":"one line","detail":"one line with \\\\n between paragraphs"}. '
+                    "No raw line breaks inside the JSON strings.",
+                },
+            ],
+            temperature=0.2,
+        )
+    except Exception:
+        raise ValueError(f"alert brief/detail parse failed; raw preview: {raw[:400]!r}")
 
 
 def chat_completion(system: str, user: str, *, temperature: float = 0.4) -> str:

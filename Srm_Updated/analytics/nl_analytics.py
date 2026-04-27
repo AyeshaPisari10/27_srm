@@ -1379,15 +1379,24 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
         if query == "supplier_risk_trend":
             if result.get("error"):
                 return str(result.get("message") or result.get("error"))
+
+            def _r1(x: Any) -> str:
+                if x is None:
+                    return "—"
+                try:
+                    return f"{round(float(x), 1)}"
+                except (TypeError, ValueError):
+                    return str(x)
+
             sid = result.get("supplier_id") or "—"
             mode = str(result.get("mode") or "full").strip().lower()
-            direction = result.get("trend") or result.get("trend_direction", "stable")
+            direction = str(result.get("trend") or result.get("trend_direction") or "stable")
+            direction_l = direction.lower()
             change = result.get("change")
             if change is None:
                 change = result.get("risk_change")
-            arrow = result.get("trend_arrow", "")
-            newest_ts = result.get("last_captured_at") or result.get("newest_captured_at") or "—"
-            prev_ts = result.get("first_captured_at") or result.get("previous_captured_at") or "—"
+            newest_ts = result.get("last_captured_at") or result.get("newest_captured_at") or ""
+            prev_ts = result.get("first_captured_at") or result.get("previous_captured_at") or ""
             on_new = result.get("overall_last")
             if on_new is None:
                 on_new = result.get("overall_newest")
@@ -1396,54 +1405,103 @@ def _format_summary(query: str, result: dict[str, Any], user_message: str | None
                 on_prev = result.get("overall_previous")
             pd = result.get("pillar_delta") or {}
             avg = result.get("avg_overall")
-            npt = result.get("points_available")
-            mode_lbl = {"full": "**Full history** (mean over all matching snapshots; trend = oldest → newest)", "day": "**Single day**", "range": "**Date range**"}.get(mode, mode)
+            npt = int(result.get("points_available") or 0)
+
+            scope_lbl = {
+                "full": "all saved portfolio refreshes we have for this supplier (oldest to newest)",
+                "day": "the calendar day you asked about",
+                "range": "the date range you asked about",
+            }.get(mode, "the selected window")
+
+            if direction_l in ("insufficient_data",):
+                note = result.get("note") or "Not enough history to describe a trend yet."
+                return f"**{sid} — risk over time**\n\n{note}"
+
+            trend_sentence = {
+                "worsening": "Overall risk **increased** from the first to the latest snapshot in this view.",
+                "improving": "Overall risk **decreased** from the first to the latest snapshot in this view.",
+                "stable": "Overall risk stayed **roughly flat** between the first and latest snapshot in this view.",
+                "flat": "Overall risk stayed **roughly flat** between the first and latest snapshot in this view.",
+            }.get(direction_l, f"Overall risk trend: **{direction}**.")
+
             lines = [
-                f"**{sid} — risk trend** {mode_lbl}",
-                f"**Direction:** {arrow} **{direction}** · **Δ overall (first → last chronologically):** **{change}** · **Rows in scope:** {npt}",
+                f"**{sid} — how risk changed**",
+                "",
+                f"We used **{npt}** stored refresh(es) for this supplier ({scope_lbl}).",
+                trend_sentence,
             ]
-            if avg is not None:
-                lines.append(f"**Mean overall score** (this scope): **{avg}**/100")
-            lines.append(f"**Endpoints:** {on_prev} (`{prev_ts}`) → **{on_new}** (`{newest_ts}`).")
-            if isinstance(pd, dict) and any(pd.get(k) is not None for k in (
-                "performance_score", "financial_score", "geo_score", "dependency_score",
-            )):
+
+            if change is not None and direction_l not in ("insufficient_data",):
+                try:
+                    ch = round(float(change), 1)
+                    lines.append(
+                        f"That is a change of **{ch:+.1f}** points on the overall score (0–100 scale) from earliest to latest in this window."
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+            if on_prev is not None and on_new is not None:
                 lines.append(
-                    "**Pillar deltas** (last − first in scope): "
-                    f"operational {pd.get('performance_score')}, financial {pd.get('financial_score')}, "
-                    f"geopolitical {pd.get('geo_score')}, dependency {pd.get('dependency_score')}."
+                    f"Overall score: **{_r1(on_prev)}**/100 earlier → **{_r1(on_new)}**/100 now "
+                    f"(first timestamp: {prev_ts[:19] if len(prev_ts) > 19 else prev_ts or '—'}; "
+                    f"latest: {newest_ts[:19] if len(newest_ts) > 19 else newest_ts or '—'})."
                 )
+
+            if avg is not None:
+                lines.append(
+                    f"Average overall score across those refreshes: **{_r1(avg)}**/100."
+                )
+
+            if isinstance(pd, dict):
                 _plab = {
-                    "performance_score": "operational",
-                    "financial_score": "financial",
-                    "geo_score": "geopolitical",
-                    "dependency_score": "dependency",
+                    "performance_score": "Operational",
+                    "financial_score": "Financial",
+                    "geo_score": "Geopolitical",
+                    "dependency_score": "Dependency",
                 }
                 signed = {k: v for k, v in pd.items() if v is not None and k in _plab}
                 if signed:
                     try:
                         max_k = max(signed, key=lambda kk: abs(float(signed[kk])))
-                        mv = float(signed[max_k])
+                        mv = round(float(signed[max_k]), 1)
+                        pillar_name = _plab.get(max_k, max_k)
                         lines.append(
-                            f"**Key driver (largest |Δ|):** {_plab.get(max_k, max_k)} "
-                            f"({mv:+.2f})"
+                            f"The **largest pillar move** in the same window was **{pillar_name}** "
+                            f"({mv:+.1f} points from first to last snapshot)."
                         )
                     except (TypeError, ValueError):
                         pass
+                    bits = []
+                    for k, lab in _plab.items():
+                        v = pd.get(k)
+                        if v is None:
+                            continue
+                        try:
+                            bits.append(f"{lab.lower()} {round(float(v), 1):+.1f}")
+                        except (TypeError, ValueError):
+                            bits.append(f"{lab.lower()} {v}")
+                    if bits:
+                        lines.append("Pillar changes (latest minus earliest): " + ", ".join(bits) + ".")
+
             snaps = list(result.get("day_snapshots") or result.get("snapshots") or [])
             if mode == "day" and snaps:
-                lines.append("**Snapshots that day (sample):**")
+                lines.append("")
+                lines.append("**That day** (sample of refreshes):")
                 for p in snaps[:3]:
-                    ts = p.get("captured_at") or p.get("timestamp") or "—"
+                    ts = str(p.get("captured_at") or p.get("timestamp") or "—")
                     ov = p.get("overall_score")
                     if ov is None:
                         ov = p.get("overall")
-                    lines.append(f"  • `{ts}` — overall **{ov}**")
+                    lines.append(f"  • {ts[:19] if len(ts) > 19 else ts} — overall {_r1(ov)}/100")
                 if len(snaps) > 3:
-                    lines.append(f"  … ({len(snaps) - 3} more snapshots not shown)")
+                    lines.append(f"  … and {len(snaps) - 3} more")
+
             if result.get("note"):
+                lines.append("")
                 lines.append(str(result.get("note")))
-            lines.append("_Ask for **snapshot history** or **series** for a raw time series export._")
+
+            lines.append("")
+            lines.append("_Tip: use the dashboard trend chart for this supplier for a visual._")
             return "\n".join(lines)
 
         if query == "supplier_comparison":

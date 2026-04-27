@@ -5,27 +5,8 @@ type ChatRole = 'user' | 'assistant'
 
 const ASSISTANT_INTRO =
   "Hi — I'm your supply-chain risk assistant.\n\n" +
-  'You can ask about:\n\n' +
-  '• **Alerts** — counts match suppliers with **overall CRITICAL** risk (same basis as the dashboard Critical Alerts KPI), not a separate AUTO/MANUAL severity tally.\n' +
-  '• **Alternate sourcing** — how many alternates are surfaced for critical suppliers, ranked alternates for a specific supplier ID, and backup or substitute options where the data supports it.\n' +
-  '• **Portfolio summary** — total supplier count, averages, and overall level mix (CRITICAL / HIGH / MEDIUM / LOW).\n' +
-  '• **Critical suppliers** — lists of suppliers by risk level on a pillar (overall, financial, geopolitical, etc.).\n' +
-  '• **Pillar level counts** — e.g. how many suppliers are LOW on geopolitical risk, or HIGH on financial (name the pillar and level).\n' +
-  '• **Pillar methodology** — calculations, **weights**, **formulas** (e.g. `rules.performance_score` expressions), risk-level **bands**, and sub-KPI meanings — grounded in the same JSON config as the dashboard (needs Azure for natural-language answers).\n' +
-  '• **Spend / exposure** — allow-listed metrics such as spend at risk for high or critical suppliers.\n' +
-  '• **Risk trends** — snapshot or simple trend views when the backend exposes them for your scoring runs.\n\n' +
-  'Use clear wording and supplier IDs when asking about a specific vendor.\n\n' +
-  '**Examples that work well**\n' +
-  '• How many alerts are there?\n' +
-  '• Portfolio summary\n' +
-  '• How many CRITICAL suppliers on overall risk?\n' +
-  '• List suppliers LOW on financial risk\n' +
-  '• How is the trend changing for geopolitical risk?\n' +
-  '• Which suppliers have the highest disaster_alert_risk? (or volatility_risk, delivery_risk, …)\n' +
-  '• Alternate supplier for V001\n' +
-  '• Formulas for performance / how is dependency risk calculated?\n' +
-  '• Spend at risk\n' +
-  '• Download CSV'
+  'Ask in plain language about alerts, critical suppliers, alternates for a supplier ID (e.g. V001), portfolio summaries, pillar levels, spend/exposure, and risk trends. ' +
+  'I answer from the same structured data as the dashboard; use supplier IDs when you mean a specific vendor.'
 
 /** User-facing reply when the question is outside supported routes or the backend returns a capability error. */
 function unsupportedCapabilityReply(): string {

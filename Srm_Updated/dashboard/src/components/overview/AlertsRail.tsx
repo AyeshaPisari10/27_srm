@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import type { AlertRecord } from '../../types/api'
 import type { SupplierRow } from '../../types/overview'
+import AlertSupplierTrendCharts from './AlertSupplierTrendCharts'
 
 function normOverallLv(row: SupplierRow | undefined): string {
   if (!row) return ''
@@ -248,6 +249,118 @@ function disruptionImpactSimulation(row: SupplierRow | undefined): { production:
   return { production: prod, altReadiness: alt, impact }
 }
 
+const DEFAULT_RECOMMENDED_ACTION =
+  'Recommended action: Review alternate suppliers for this vendor to mitigate supply chain disruption risk. Consider dual-sourcing or qualification of backup vendors for shared materials.'
+
+function parseExistingAlertBody(body: string): { short: string; detailed: string; recommended: string } {
+  const t = body.trim()
+  if (!t) return { short: '', detailed: '', recommended: DEFAULT_RECOMMENDED_ACTION }
+  const parts = t.split(/\n\n+/).map((p) => p.trim()).filter(Boolean)
+  let rec = DEFAULT_RECOMMENDED_ACTION
+  const ri = parts.findIndex((p) => /^recommended action:/i.test(p))
+  if (ri >= 0) {
+    rec = parts[ri]
+    parts.splice(ri, 1)
+  }
+  const short = parts.slice(0, 2).join(' ')
+  const detailed = parts.slice(2).join('\n\n')
+  return { short, detailed, recommended: rec }
+}
+
+/** Short + detailed copy for synthetic / context-built alerts (no duplicate of rule body). */
+function buildAlertStructured(
+  a: AlertRecord,
+  supplierRow: SupplierRow | undefined,
+  ctx: Record<string, unknown> | null,
+): { short: string; detailed: string; recommended: string } {
+  const sid = String(a.supplier_id || '').trim()
+  const name =
+    a.title?.replace(/^(CRITICAL|AUTO|MANUAL):?\s*/i, '').trim() ||
+    supplierRow?.supplier_name ||
+    sid ||
+    'Supplier'
+  const vars = (ctx?.variables || ctx?.scores_at_alert || {}) as Record<string, number>
+  const ov =
+    numOrUndef(supplierRow?.overall_risk_score) ??
+    numOrUndef(vars.overall)
+  const perf =
+    numOrUndef(supplierRow?.performance_risk_score) ??
+    numOrUndef(vars.performance)
+  const fin =
+    numOrUndef(supplierRow?.financial_risk_score) ??
+    numOrUndef(vars.financial)
+  const geo =
+    numOrUndef(supplierRow?.geopolitical_risk_score) ??
+    numOrUndef(vars.geo)
+  const dep =
+    numOrUndef(supplierRow?.dependency_risk_score) ??
+    numOrUndef(vars.dependency)
+
+  const openShort =
+    ov != null
+      ? `${name} (${sid}) is overall CRITICAL with a score of ${ov.toFixed(1)}/100.`
+      : `${name} (${sid}) is overall CRITICAL.`
+
+  const ranked: [string, number][] = []
+  if (typeof dep === 'number') ranked.push(['Dependency', dep])
+  if (typeof fin === 'number') ranked.push(['Financial', fin])
+  if (typeof perf === 'number') ranked.push(['Performance', perf])
+  if (typeof geo === 'number') ranked.push(['Geopolitical', geo])
+  ranked.sort((a, b) => b[1] - a[1])
+  const driverSentence =
+    ranked.length > 0
+      ? `Primary driver: ${ranked[0][0]} at ${ranked[0][1].toFixed(1)}/100.`
+      : ctx?.primary_risk_driver
+        ? `Primary driver: ${String(ctx.primary_risk_driver)}.`
+        : ''
+  const short = [openShort, driverSentence].filter(Boolean).join(' ')
+
+  const detailedParts: string[] = []
+  if (ranked.length) {
+    detailedParts.push(`Pillar breakdown: ${ranked.map(([l, s]) => `${l} ${s.toFixed(1)}`).join(', ')}.`)
+  }
+  const rl = (ctx?.risk_levels || {}) as Record<string, string>
+  const overallLv = String(supplierRow?.overall_risk_level || rl.overall || '').toUpperCase()
+  const opLv = String(supplierRow?.performance_risk_level || rl.performance || '').toUpperCase()
+  const finLv = String(supplierRow?.financial_risk_level || rl.financial || '').toUpperCase()
+  const geoLv = String(supplierRow?.geopolitical_risk_level || rl.geopolitical || '').toUpperCase()
+  const depLv = String(supplierRow?.dependency_risk_level || rl.dependency || '').toUpperCase()
+  if (overallLv || opLv || finLv || geoLv || depLv) {
+    detailedParts.push(
+      `Risk levels — Overall: ${overallLv || '—'}, Performance: ${opLv || '—'}, Financial: ${finLv || '—'}, Geopolitical: ${geoLv || '—'}, Dependency: ${depLv || '—'}.`,
+    )
+  }
+  const tdRaw = ctx?.trend_direction != null ? String(ctx.trend_direction) : ''
+  const trendHuman =
+    tdRaw === 'worsening' ? 'worsening' : tdRaw === 'improving' ? 'improving' : 'stable'
+  const tc = typeof ctx?.trend_risk_change === 'number' ? (ctx.trend_risk_change as number) : 0
+  detailedParts.push(
+    `Trend: ${trendHuman} → overall change ${tc >= 0 ? '+' : ''}${tc.toFixed(2)} vs previous snapshot.`,
+  )
+  const tdetail = ctx?.trend_detail != null ? String(ctx.trend_detail).trim() : ''
+  if (tdetail) detailedParts.push(tdetail)
+
+  const recommended =
+    `Recommended action: Review alternate suppliers for ${sid || 'this supplier'} to mitigate supply chain disruption risk. Consider dual-sourcing or qualification of backup vendors for shared materials.`
+  return { short, detailed: detailedParts.join('\n\n'), recommended }
+}
+
+/** Highest pillar by score — same ordering as buildAlertStructured (for live “why this alert”). */
+function primaryRiskDriverLabelFromRow(row: SupplierRow | undefined): string | null {
+  if (!row) return null
+  const ranked: [string, number][] = []
+  const dep = numOrUndef(row.dependency_risk_score)
+  const fin = numOrUndef(row.financial_risk_score)
+  const perf = numOrUndef(row.performance_risk_score)
+  const geo = numOrUndef(row.geopolitical_risk_score)
+  if (typeof dep === 'number') ranked.push(['Dependency', dep])
+  if (typeof fin === 'number') ranked.push(['Financial', fin])
+  if (typeof perf === 'number') ranked.push(['Performance', perf])
+  if (typeof geo === 'number') ranked.push(['Geopolitical', geo])
+  ranked.sort((a, b) => b[1] - a[1])
+  return ranked.length > 0 ? ranked[0][0] : null
+}
+
 function mitigationActionHint(row: SupplierRow | undefined, totalPoValue: number): string {
   const lv = String(row?.overall_risk_level ?? '').toUpperCase()
   if (lv === 'CRITICAL' && totalPoValue >= 25_000_000) {
@@ -259,8 +372,10 @@ function mitigationActionHint(row: SupplierRow | undefined, totalPoValue: number
   return '**Action:** track execution; expand alternates if dates slip or scores worsen.'
 }
 
-function riskScoreDisplay(a: AlertRecord): string | null {
-  // Match overview / Alternates panel: raw overall risk from batch merge.
+function riskScoreDisplay(a: AlertRecord, row?: SupplierRow): string | null {
+  const live = numOrUndef(row?.overall_risk_score)
+  if (live != null) return live.toFixed(1)
+  // Match overview when no live row: raw overall from alert payload.
   // priority_score is trend-adjusted (risk × factor) for queue ranking only — do not show as "risk score".
   const raw = a.priority_risk_score
   if (raw != null && !Number.isNaN(Number(raw))) return Number(raw).toFixed(1)
@@ -404,7 +519,7 @@ function AlertTableRow({
   riskDataAsOfIso?: string
   supplierRow?: SupplierRow
 }) {
-  const score = riskScoreDisplay(a)
+  const score = riskScoreDisplay(a, supplierRow)
   const label = severityLabel(a.severity)
   const badge = severityBadge(a.severity)
   const storedCtx = useMemo(() => parseRiskContext(a.risk_context_json), [a.risk_context_json])
@@ -422,7 +537,9 @@ function AlertTableRow({
     return storedCtx
   }, [a.synthetic, a.body, supplierRow, storedCtx])
 
-  const driverLabel = ctx?.primary_risk_driver ? String(ctx.primary_risk_driver) : null
+  const driverLabel =
+    primaryRiskDriverLabelFromRow(supplierRow) ??
+    (ctx?.primary_risk_driver ? String(ctx.primary_risk_driver) : null)
   const supplierName = String(a.title || '').replace(/^(CRITICAL|AUTO|MANUAL):?\s*/i, '').trim()
   const riskFresh = riskDataAsOfIso?.trim()
     ? relTime(riskDataAsOfIso)
@@ -491,6 +608,16 @@ function PillarBar({ label, score, level }: { label: string; score: number; leve
 
 type PoBucket = { line_count?: number; distinct_po_count?: number; total_po_value?: number }
 
+type PoDatasetSummary = {
+  all_time_line_count?: number
+  all_time_distinct_po_count?: number
+  all_time_total_po_value?: number
+  distinct_material_codes?: number
+  avg_delivery_delay_days?: number | null
+  on_time_delivery_rate_pct?: number | null
+  top_materials_by_value?: { material_code: string; total_po_value: number }[]
+}
+
 type PoForwardResponse = {
   line_count?: number
   distinct_po_count?: number
@@ -501,6 +628,86 @@ type PoForwardResponse = {
   buckets?: { next_30d?: PoBucket; d30_90d?: PoBucket; beyond_90d?: PoBucket }
   portfolio_forward_po_value_total?: number
   pct_of_forward_portfolio_po_value?: number | null
+  po_dataset_summary?: PoDatasetSummary
+}
+
+/** Extra PO context (materials, delivery) — order counts & value are shown in the panel card above. */
+function atRiskPoImpactText(
+  supplierRow: SupplierRow | undefined,
+  po: PoForwardResponse | null,
+  poLoading: boolean,
+): string | null {
+  if (poLoading) return null
+  const sid = String(supplierRow?.supplier_id || '').trim()
+  const fmt = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+  const spend = numOrUndef(supplierRow?.spend_share_pct)
+  const parts: string[] = []
+
+  if (!po) {
+    if (spend != null) {
+      parts.push(`Spend share in the current filtered portfolio view: ${spend.toFixed(2)}%.`)
+    }
+    return parts.length
+      ? `${parts.join(' ')} PO counts and value will appear here once PO data loads for ${sid || 'this supplier'}.`
+      : `PO profile not loaded for ${sid || 'this supplier'} — expand again or check the network/API.`
+  }
+
+  const ds = po.po_dataset_summary
+  const histOrders = ds?.all_time_distinct_po_count ?? 0
+  const histLines = ds?.all_time_line_count ?? 0
+  const histVal = ds?.all_time_total_po_value ?? 0
+  const hasHist = histOrders > 0 || histLines > 0 || (typeof histVal === 'number' && histVal > 0)
+
+  if (ds && hasHist) {
+    if (ds.distinct_material_codes != null) {
+      parts.push(`${ds.distinct_material_codes} distinct material code(s) on historical PO lines.`)
+    }
+    if (ds.top_materials_by_value?.length) {
+      const tops = ds.top_materials_by_value
+        .map((m) => `${m.material_code || '—'} (${fmt.format(m.total_po_value)})`)
+        .join('; ')
+      parts.push(`Top materials by historical PO value: ${tops}.`)
+    }
+    if (ds.avg_delivery_delay_days != null) {
+      parts.push(`Average delivery delay (historical): ${ds.avg_delivery_delay_days} days.`)
+    }
+    if (ds.on_time_delivery_rate_pct != null) {
+      parts.push(`On-time delivery rate (historical): ${ds.on_time_delivery_rate_pct}%.`)
+    }
+  } else if (ds && !hasHist) {
+    parts.push(
+      `No PO rows in the enriched file for supplier ${sid || '(unknown)'} — verify supplier_id matches po_data.csv.`,
+    )
+  }
+
+  const fwdLines = typeof po.line_count === 'number' ? po.line_count : 0
+  const fwdVal = typeof po.total_po_value === 'number' ? po.total_po_value : 0
+  if (fwdLines > 0 && fwdVal > 0) {
+    const mos = typeof po.months === 'number' ? po.months : 6
+    parts.push(
+      `Forward window (next ${mos} months): ${po.distinct_po_count ?? 0} PO(s), ${fwdLines} line(s), ` +
+        `${fmt.format(fwdVal)} open by due date.`,
+    )
+    if (po.pct_of_forward_portfolio_po_value != null) {
+      parts.push(`That forward book is ${po.pct_of_forward_portfolio_po_value}% of portfolio forward PO value in the same window.`)
+    }
+  } else if (hasHist) {
+    parts.push('No open forward-dated lines in the selected window; exposure is still reflected in the historical totals above.')
+  }
+
+  if (spend != null) {
+    parts.push(`Spend share in the current filtered portfolio view: ${spend.toFixed(2)}%.`)
+  }
+  if (!parts.length && hasHist) {
+    parts.push('See historical order count and total PO value in the box above.')
+  }
+  if (!parts.length) {
+    return null
+  }
+  parts.push(
+    'Net: order count, PO value, and materials above describe po_data exposure if this supplier cannot perform while the alert is open.',
+  )
+  return parts.join(' ')
 }
 
 function AlertExpandedContent({
@@ -516,42 +723,79 @@ function AlertExpandedContent({
 }) {
   const navigate = useNavigate()
   const location = useLocation()
+  const [briefNarrative, setBriefNarrative] = useState<string | null>(null)
   const [narrative, setNarrative] = useState<string | null>(null)
   const [narrativeLoading, setNarrativeLoading] = useState(false)
   const [poFwd, setPoFwd] = useState<PoForwardResponse | null>(null)
   const [poFwdLoading, setPoFwdLoading] = useState(false)
 
   useEffect(() => {
+    setBriefNarrative(null)
     setNarrative(null)
-  }, [a.id, a.supplier_id, supplierRow?.overall_risk_score, supplierRow?.financial_risk_score, ctx])
-
-  const fetchNarrative = useCallback(() => {
-    if (narrative || narrativeLoading || !ctx || !Object.keys(ctx).length) return
+    const hasCtx = ctx && Object.keys(ctx).length > 0
+    if (!hasCtx && !supplierRow) {
+      setNarrativeLoading(false)
+      return
+    }
+    let cancel = false
     setNarrativeLoading(true)
     const live = supplierRow
       ? {
+          supplier_id: supplierRow.supplier_id,
           overall_risk_score: numOrUndef(supplierRow.overall_risk_score),
-          financial_risk_score: numOrUndef(supplierRow.financial_risk_score),
-          geopolitical_risk_score: numOrUndef(supplierRow.geopolitical_risk_score),
-          performance_risk_score: numOrUndef(supplierRow.performance_risk_score),
-          dependency_risk_score: numOrUndef(supplierRow.dependency_risk_score),
-          spend_share_pct: numOrUndef(supplierRow.spend_share_pct),
           overall_risk_level: supplierRow.overall_risk_level,
+          financial_risk_score: numOrUndef(supplierRow.financial_risk_score),
+          financial_risk_level: supplierRow.financial_risk_level,
+          geopolitical_risk_score: numOrUndef(supplierRow.geopolitical_risk_score),
+          geopolitical_risk_level: supplierRow.geopolitical_risk_level,
+          performance_risk_score: numOrUndef(supplierRow.performance_risk_score),
+          performance_risk_level: supplierRow.performance_risk_level,
+          dependency_risk_score: numOrUndef(supplierRow.dependency_risk_score),
+          dependency_risk_level: supplierRow.dependency_risk_level,
+          spend_share_pct: numOrUndef(supplierRow.spend_share_pct),
         }
-      : undefined
+      : {}
     axios
-      .post<{ narrative: string }>('/api/ai/synthesize/alert', {
-        risk_context: ctx,
+      .post<{ narrative?: string; brief?: string }>('/api/ai/synthesize/alert', {
+        risk_context: hasCtx ? ctx : {},
         supplier_id: a.supplier_id,
         supplier_name: a.title?.replace(/^(CRITICAL|AUTO|MANUAL):?\s*/i, '').trim(),
         live_overview: live,
       })
-      .then((r) => setNarrative(r.data.narrative))
-      .catch(() => setNarrative(null))
-      .finally(() => setNarrativeLoading(false))
-  }, [a.supplier_id, a.title, ctx, narrative, narrativeLoading, supplierRow])
-
-  useEffect(() => { fetchNarrative() }, [fetchNarrative])
+      .then((r) => {
+        if (cancel) return
+        setBriefNarrative((r.data.brief && r.data.brief.trim()) || null)
+        setNarrative((r.data.narrative && r.data.narrative.trim()) || null)
+      })
+      .catch(() => {
+        if (cancel) return
+        setBriefNarrative(null)
+        setNarrative(null)
+      })
+      .finally(() => {
+        if (!cancel) setNarrativeLoading(false)
+      })
+    return () => {
+      cancel = true
+    }
+  }, [
+    a.id,
+    a.supplier_id,
+    a.title,
+    ctx,
+    supplierRow?.supplier_id,
+    supplierRow?.overall_risk_score,
+    supplierRow?.overall_risk_level,
+    supplierRow?.financial_risk_score,
+    supplierRow?.geopolitical_risk_score,
+    supplierRow?.performance_risk_score,
+    supplierRow?.dependency_risk_score,
+    supplierRow?.spend_share_pct,
+    supplierRow?.financial_risk_level,
+    supplierRow?.geopolitical_risk_level,
+    supplierRow?.performance_risk_level,
+    supplierRow?.dependency_risk_level,
+  ])
 
   useEffect(() => {
     const sid = String(a.supplier_id || '').trim()
@@ -595,6 +839,16 @@ function AlertExpandedContent({
       }
     : null
 
+  const rowLevels: Partial<Record<'dependency' | 'financial' | 'performance' | 'geopolitical', string>> =
+    supplierRow
+      ? {
+          dependency: supplierRow.dependency_risk_level,
+          financial: supplierRow.financial_risk_level,
+          performance: supplierRow.performance_risk_level,
+          geopolitical: supplierRow.geopolitical_risk_level,
+        }
+      : {}
+
   const pillarData = [
     { label: 'Dependency', key: 'dependency', levelKey: 'dependency' },
     { label: 'Financial', key: 'financial', levelKey: 'financial' },
@@ -605,10 +859,16 @@ function AlertExpandedContent({
       const liveScore = liveBreakdown ? liveBreakdown[p.key as keyof typeof liveBreakdown] : undefined
       const snapScore = breakdown[p.key] ?? variables[p.key]
       const score = typeof liveScore === 'number' ? liveScore : snapScore ?? null
+      const lk = p.levelKey as keyof typeof rowLevels
+      const fromRow = rowLevels[lk]
+      const levelRaw =
+        typeof liveScore === 'number'
+          ? String(fromRow || levels[p.levelKey] || levels[p.key] || '')
+          : String(levels[p.levelKey] || levels[p.key] || '')
       return {
         ...p,
         score,
-        level: (levels[p.levelKey] || levels[p.key] || '').toUpperCase(),
+        level: levelRaw.toUpperCase(),
         live: typeof liveScore === 'number',
       }
     })
@@ -677,6 +937,24 @@ function AlertExpandedContent({
     }
   })()
 
+  const alertCopy = useMemo(() => {
+    // Prefer live overview row so summary matches risk breakdown / trend (avoid stale alert body).
+    if (supplierRow) return buildAlertStructured(a, supplierRow, ctx)
+    const existing = (a.body || '').trim()
+    if (existing && !a.synthetic) return parseExistingAlertBody(existing)
+    return buildAlertStructured(a, supplierRow, ctx)
+  }, [a.body, a.synthetic, a.supplier_id, a.title, supplierRow, ctx])
+
+  const shortText = reconcileAlertBodyOverallScore(
+    alertCopy.short,
+    numOrUndef(supplierRow?.overall_risk_score),
+  )
+  const recommendedText = alertCopy.recommended
+  const impactText = atRiskPoImpactText(supplierRow, poFwd, poFwdLoading)
+  const whyOneLine = driverLabel
+    ? `Driven by ${driverLabel} risk.`
+    : 'Driven by overall CRITICAL threshold.'
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -690,59 +968,34 @@ function AlertExpandedContent({
           </span>
         )}
       </div>
-      {a.body?.trim() && (
-        <p className="text-xs leading-relaxed text-slate-600 border-l-2 border-rose-200 pl-3">
-          {reconcileAlertBodyOverallScore(a.body, numOrUndef(supplierRow?.overall_risk_score))}
-        </p>
-      )}
-      {a.synthetic && supplierRow?.overall_risk_score != null ? (
-        <p className="text-[11px] text-slate-600">
-          Overall {Number(supplierRow.overall_risk_score).toFixed(1)}/100 (live portfolio) · open the alternates panel for ranked substitutes.
-        </p>
-      ) : null}
-      <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 space-y-2">
-        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Recommended actions</p>
-        <ol className="list-decimal list-inside text-[11px] text-slate-700 space-y-1">
-          {recommendedActionsList().map((t) => (
-            <li key={t}>{t}</li>
-          ))}
-        </ol>
-        {imbalanceLine ? (
-          <p className="text-[11px] leading-relaxed text-amber-900 bg-amber-50/90 border border-amber-100 rounded-md px-2 py-1.5">
-            <span className="font-bold">Insight · </span>
-            {imbalanceLine.replace(/\*\*/g, '')}
-          </p>
-        ) : null}
-      </div>
 
-      {/* Why this alert */}
-      <div>
-        <div className="flex items-center gap-2 mb-2">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600">Why this alert?</span>
-          {driverLabel && (
-            <span className="text-[10px] rounded-full bg-rose-50 px-2 py-0.5 font-semibold text-rose-700">
-              Driven by {driverLabel}
-            </span>
-          )}
-        </div>
-
-        {narrativeLoading ? (
-          <div className="flex items-center gap-2 py-2">
-            <div className="h-3 w-3 animate-spin rounded-full border-2 border-slate-200 border-t-rose-400" />
-            <span className="text-xs text-slate-400">Generating explanation…</span>
-          </div>
-        ) : narrative ? (
-          <div className="rounded-lg border border-slate-100 bg-white p-3">
-            <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-line">{narrative}</p>
-          </div>
+      <div className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-2">Alert summary</p>
+        {narrativeLoading && !briefNarrative && !shortText ? (
+          <p className="text-xs text-slate-400">Generating summary…</p>
         ) : (
-          <p className="text-sm text-slate-600">
-            {a.supplier_id} breached the critical risk threshold
-            {overall != null ? ` with an overall score of ${overall.toFixed(1)}/100` : ''}.
-            {driverLabel ? ` The primary driver is ${driverLabel} risk.` : ''}
-          </p>
+          <>
+            <p className="text-sm font-medium leading-relaxed text-slate-900">
+              {(briefNarrative && briefNarrative.replace(/\*\*/g, '').trim()) || shortText || '—'}
+            </p>
+            {briefNarrative ? (
+              <p className="text-[10px] text-slate-500 mt-1.5">
+                Numbers align with the live risk breakdown below (latest portfolio refresh).
+              </p>
+            ) : null}
+          </>
         )}
       </div>
+
+      {a.supplier_id?.trim() ? (
+        <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-3">
+          <AlertSupplierTrendCharts supplierId={String(a.supplier_id).trim()} supplierRow={supplierRow} />
+        </div>
+      ) : null}
+
+      <p className="text-[11px] font-semibold text-rose-600">
+        <span className="uppercase tracking-wide">Why this alert?</span> {whyOneLine}
+      </p>
 
       {/* Pillar breakdown visual */}
       {pillarData.length > 0 && (
@@ -774,20 +1027,83 @@ function AlertExpandedContent({
         </div>
       )}
 
-      {poFwdContent.kind === 'nodata' ? (
-        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-1">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-900">Forward purchase orders</p>
-          <p className="text-xs text-slate-700">
-            No scheduled PO lines with due dates in the next {poFwdContent.mos} months for this supplier in the enriched dataset.
+      <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 px-3 py-3 space-y-3">
+        <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-950">At-risk impact (PO data)</p>
+        {poFwdLoading ? (
+          <p className="text-[11px] text-slate-500">Loading PO profile from po_data…</p>
+        ) : poFwd ? (
+          <div className="rounded-md border border-indigo-100/90 bg-white px-2.5 py-2 shadow-sm">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-indigo-900">Historical PO book (po_data)</p>
+            {(() => {
+              const dsH = poFwd.po_dataset_summary
+              const ho = typeof dsH?.all_time_distinct_po_count === 'number' ? dsH.all_time_distinct_po_count : 0
+              const hl = typeof dsH?.all_time_line_count === 'number' ? dsH.all_time_line_count : 0
+              const hv = typeof dsH?.all_time_total_po_value === 'number' ? dsH.all_time_total_po_value : 0
+              const moneyHist = new Intl.NumberFormat(undefined, {
+                style: 'currency',
+                currency: 'USD',
+                maximumFractionDigits: 0,
+              }).format(hv)
+              const hasH = ho > 0 || hl > 0 || hv > 0
+              return hasH ? (
+                <p className="text-sm text-slate-900 font-semibold leading-snug mt-1 tabular-nums">
+                  <span className="text-indigo-950">{ho}</span> purchase order{ho === 1 ? '' : 's'},{' '}
+                  <span className="text-indigo-950">{hl}</span> line item{hl === 1 ? '' : 's'},{' '}
+                  <span className="text-indigo-950">{moneyHist}</span> total PO value for{' '}
+                  <span className="font-mono text-[11px] text-slate-800">{String(a.supplier_id || '').trim() || '—'}</span>{' '}
+                  in the enriched file (all due dates).
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-600 mt-1">
+                  No PO lines in the enriched extract for{' '}
+                  <span className="font-mono font-semibold">{String(a.supplier_id || '').trim() || '—'}</span> — check{' '}
+                  <code className="text-[10px]">supplier_id</code> vs po_data.
+                </p>
+              )
+            })()}
+          </div>
+        ) : (
+          <p className="text-[11px] text-slate-500">PO data not loaded.</p>
+        )}
+        {!poFwdLoading && poFwd && poFwdContent.kind === 'loaded' ? (
+          <p className="text-xs font-semibold text-slate-900 leading-snug">
+            Forward window (next {poFwdContent.mos} months, by due date):{' '}
+            <span className="font-bold tabular-nums text-indigo-950">{poFwdContent.orders}</span> purchase order
+            {poFwdContent.orders === 1 ? '' : 's'},{' '}
+            <span className="font-bold tabular-nums text-indigo-950">{poFwdContent.lineItems}</span> line item
+            {poFwdContent.lineItems === 1 ? '' : 's'},{' '}
+            <span className="font-bold tabular-nums text-indigo-950">{poFwdContent.money}</span> open PO value.
           </p>
-          <p className="text-[11px] text-slate-500">
-            Confirm supplier IDs match the PO file and that <code className="text-[10px]">po_due_date</code> is populated.
+        ) : null}
+        {!poFwdLoading && poFwd && poFwdContent.kind === 'nodata' ? (
+          <p className="text-xs font-medium text-slate-800 leading-snug">
+            Forward window (next {poFwdContent.mos} months, by due date):{' '}
+            <span className="tabular-nums font-semibold">0</span> purchase orders,{' '}
+            <span className="tabular-nums font-semibold">0</span> line items,{' '}
+            <span className="tabular-nums font-semibold">
+              {new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(0)}
+            </span>{' '}
+            open value — nothing due in range (historical totals above still reflect po_data).
           </p>
-        </div>
-      ) : null}
-      {poFwdContent.kind === 'loaded' ? (
-        <div className="rounded-lg border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white px-3 py-3 space-y-3">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-900">Forward purchase orders</p>
+        ) : null}
+        {!poFwdLoading && impactText ? (
+          <p className="text-xs leading-relaxed text-slate-900">{impactText.replace(/\*\*/g, '')}</p>
+        ) : null}
+
+        {poFwdContent.kind === 'nodata' ? (
+          <div className="rounded-md border border-indigo-100/80 bg-white/80 px-2 py-2 space-y-1">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-indigo-800">Forward window</p>
+            <p className="text-[11px] text-slate-700">
+              No scheduled PO lines with due dates in the next {poFwdContent.mos} months for this supplier.
+            </p>
+            <p className="text-[10px] text-slate-500">
+              Confirm supplier IDs match the PO file and that <code className="text-[10px]">po_due_date</code> is populated.
+            </p>
+          </div>
+        ) : null}
+        {poFwdContent.kind === 'loaded' ? (
+          <div className="rounded-md border border-indigo-100/80 bg-white/90 px-2 py-2 space-y-3">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-indigo-800">Forward window detail</p>
           <div className="grid gap-2 sm:grid-cols-2">
             <div className="rounded-md border border-indigo-100/80 bg-white/90 p-2">
               <p className="text-[9px] font-bold uppercase text-indigo-800">Risk-weighted exposure</p>
@@ -857,14 +1173,12 @@ function AlertExpandedContent({
             </ul>
           </div>
           <p className="text-[11px] text-slate-700 leading-relaxed">{poFwdContent.actionHint.replace(/\*\*/g, '')}</p>
-          <p className="text-[10px] text-slate-500">
-            Amounts are exposure to reschedule / qualify alternates — not predicted loss. Use alternates for ranked substitutes.
-          </p>
-        </div>
-      ) : null}
-      {poFwdContent.kind === 'loading' ? (
-        <div className="rounded-lg border border-indigo-100 bg-indigo-50/40 px-3 py-2 text-[11px] text-slate-600">Loading forward order exposure…</div>
-      ) : null}
+            <p className="text-[10px] text-slate-500">
+              Amounts are exposure to reschedule / qualify alternates — not predicted loss.
+            </p>
+          </div>
+        ) : null}
+      </div>
 
       {/* Loss / exposure */}
       <div className="rounded-lg border border-amber-100 bg-amber-50/50 px-3 py-2.5">
@@ -874,6 +1188,46 @@ function AlertExpandedContent({
             ? `Roughly ${spend.toFixed(1)}% of spend in the current filtered view is tied to this supplier. Sustained failure could idle dependent production until alternates are qualified.`
             : 'Sustained critical supplier failure typically causes line stoppage, expedite costs, and revenue-at-risk until mitigation or alternate sourcing is in place.'}
         </p>
+      </div>
+
+      <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 space-y-2">
+        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Recommended actions</p>
+        <ol className="list-decimal list-inside text-[11px] text-slate-700 space-y-1">
+          {recommendedActionsList().map((t) => (
+            <li key={t}>{t}</li>
+          ))}
+        </ol>
+        <p className="text-[11px] leading-relaxed text-slate-600 border-t border-slate-100 pt-2">
+          {recommendedText.replace(/\*\*/g, '')}
+        </p>
+        {imbalanceLine ? (
+          <p className="text-[11px] leading-relaxed text-amber-900 bg-amber-50/90 border border-amber-100 rounded-md px-2 py-1.5">
+            <span className="font-bold">Insight · </span>
+            {imbalanceLine.replace(/\*\*/g, '')}
+          </p>
+        ) : null}
+      </div>
+
+      <div>
+        <div className="flex items-center gap-2 mb-2">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            More detail (AI — same scores as breakdown)
+          </span>
+        </div>
+        {narrativeLoading ? (
+          <div className="flex items-center gap-2 py-2">
+            <div className="h-3 w-3 animate-spin rounded-full border-2 border-slate-200 border-t-rose-400" />
+            <span className="text-xs text-slate-400">Generating explanation…</span>
+          </div>
+        ) : narrative ? (
+          <div className="rounded-lg border border-slate-100 bg-white p-3">
+            <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-line">
+              {narrative.replace(/\*\*/g, '')}
+            </p>
+          </div>
+        ) : (
+          <p className="text-[11px] text-slate-500">No extra AI narrative for this alert.</p>
+        )}
       </div>
 
       {/* Action button — hash opens & expands that focal in Alternates panel (CriticalAlternatesPanel) */}

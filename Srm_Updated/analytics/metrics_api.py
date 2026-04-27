@@ -6,6 +6,7 @@ Callers pass get_overview() to avoid circular imports with app.py.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -14,6 +15,43 @@ from typing import Any
 from analytics import rag_store, srm_store
 
 _risk_engine_by_root: dict[str, Any] = {}
+
+
+def _snapshot_row_components(payload_json: str | None) -> dict[str, dict[str, float]] | None:
+    """Extract sub-KPI dicts from stored overview row JSON (risk_snapshots.payload_json)."""
+    if not payload_json or not str(payload_json).strip():
+        return None
+    try:
+        p = json.loads(payload_json)
+    except Exception:
+        return None
+    if not isinstance(p, dict):
+        return None
+    out: dict[str, dict[str, float]] = {}
+    mapping = (
+        ("performance", "perf_components"),
+        ("financial", "fin_components"),
+        ("geopolitical", "geo_components"),
+        ("dependency", "dep_components"),
+    )
+    for pillar_key, raw_key in mapping:
+        raw = p.get(raw_key)
+        if not isinstance(raw, dict):
+            continue
+        clean: dict[str, float] = {}
+        for a, b in raw.items():
+            if b is None:
+                continue
+            try:
+                fv = float(b)
+            except (TypeError, ValueError):
+                continue
+            if math.isnan(fv):
+                continue
+            clean[str(a)] = round(fv, 4)
+        if clean:
+            out[pillar_key] = clean
+    return out or None
 
 
 def _get_risk_engine(srm_root: Path) -> Any:
@@ -701,20 +739,31 @@ def run_query(
         if on_day:
             rows = [r for r in rows if str(r.get("captured_at") or "").startswith(on_day)]
             rows = rows[:lim]
+        want_components = str(params.get("expand_components") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         series = []
         for r in reversed(rows):
-            series.append(
-                {
-                    "captured_at": r.get("captured_at"),
-                    "source": r.get("source"),
-                    "overall_score": r.get("overall_score"),
-                    "overall_level": r.get("overall_level"),
-                    "performance_score": r.get("performance_score"),
-                    "financial_score": r.get("financial_score"),
-                    "geo_score": r.get("geo_score"),
-                    "dependency_score": r.get("dependency_score"),
-                }
-            )
+            pt: dict[str, Any] = {
+                "captured_at": r.get("captured_at"),
+                "source": r.get("source"),
+                "overall_score": r.get("overall_score"),
+                "overall_level": r.get("overall_level"),
+                "performance_score": r.get("performance_score"),
+                "financial_score": r.get("financial_score"),
+                "geo_score": r.get("geo_score"),
+                "dependency_score": r.get("dependency_score"),
+            }
+            if want_components:
+                pj = r.get("payload_json")
+                if pj is not None:
+                    pj = str(pj)
+                comp = _snapshot_row_components(pj)
+                if comp:
+                    pt["components"] = comp
+            series.append(pt)
         out: dict[str, Any] = {"supplier_id": sid, "points": series}
         if on_day:
             out["on_date"] = on_day

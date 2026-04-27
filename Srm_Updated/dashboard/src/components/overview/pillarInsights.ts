@@ -8,7 +8,7 @@ import type { SupplierRow } from '../../types/overview'
 function kpiAvg(rows: SupplierRow[], key: string): number | null {
   const vals: number[] = []
   for (const r of rows) {
-    const v = (r as Record<string, unknown>)[key]
+    const v = (r as unknown as Record<string, unknown>)[key]
     if (typeof v === 'number' && !Number.isNaN(v)) vals.push(v)
   }
   return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null

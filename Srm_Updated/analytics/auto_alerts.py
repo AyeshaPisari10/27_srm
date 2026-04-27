@@ -53,7 +53,7 @@ def _synced_critical_thresholds(srm_root: Path) -> dict[str, float]:
         "overall": _critical_min_from_risk_levels(po, ["overall_risk", "risk_levels"], 28.0),
         "performance": _critical_min_from_risk_levels(po, ["performance_score", "risk_levels"], 36.0),
         "dependency": _critical_min_from_risk_levels(po, ["dependency_risk", "risk_levels"], 32.0),
-        "financial": _critical_min_from_risk_levels(fin, ["risk_levels"], 65.0),
+        "financial": _critical_min_from_risk_levels(fin, ["risk_levels"], 48.0),
         "geo": float(GEO_RISK_LEVELS["CRITICAL"]["min"]),
     }
 

@@ -104,8 +104,8 @@
   },
   "risk_levels": {
     "LOW":      { "min": 0,  "max": 18 },
-    "MEDIUM":   { "min": 18, "max": 32 },
-    "HIGH":     { "min": 32, "max": 48 },
+    "MEDIUM":   { "min": 18, "max": 40 },
+    "HIGH":     { "min": 40, "max": 48 },
     "CRITICAL": { "min": 48, "max": 100.001 }
   }
 }
