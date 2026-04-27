@@ -930,7 +930,8 @@ class RiskEngine:
             r.raise_for_status()
             features = r.json().get("features", [])
             sev = sum(max(0, (f["properties"]["mag"] - 3) * 15) for f in features if f["properties"].get("mag"))
-            damped = min(100.0, sev * 0.55)
+            # Softer cap: many seismically active countries otherwise peg at 100 whenever USGS returns a full page.
+            damped = min(100.0, sev * 0.38)
             quakes = [{"title": f["properties"]["title"], "magnitude": f["properties"]["mag"]} for f in features[:10]]
             logger.debug("EARTHQUAKE [%s] %d events (mag>=4), severity_sum=%.1f → score=%.2f",
                           country, len(features), sev, damped)
@@ -998,8 +999,9 @@ class RiskEngine:
                 if any(kw in _blob(a) for kw in GEO_NEGATIVE_KEYWORDS)
                 and not any(kw in _blob(a) for kw in WAR_CONFLICT_KEYWORDS)
             )
-            raw = war_hits * 19.0 + sec_hits * 7.0
-            score = 0.0 if not articles else min(100.0, raw + min(12.0, float(len(articles)) * 0.45))
+            # Queries already bias toward conflict terms; damp multipliers + volume bonus so scores are not pegged at 100.
+            raw = war_hits * 11.0 + sec_hits * 5.0
+            score = 0.0 if not articles else min(100.0, raw + min(6.0, float(len(articles)) * 0.22))
             news = [{"title": a.get("title", ""), "source": a.get("source", {}).get("title", "")} for a in articles[:5]]
             logger.debug("GEO_NEWS [%s] %d articles, war=%d sec=%d → score=%.2f",
                           country, len(articles), war_hits, sec_hits, score)

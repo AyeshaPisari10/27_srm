@@ -306,7 +306,7 @@ export const TOP_SUPPLIER_SUBKPI_BY_PILLAR: Record<string, TopSupplierSubKpiSpec
       { key: 'weather_severity_risk', label: 'Wx' },
       { key: 'earthquake_risk', label: 'Eq' },
       { key: 'disaster_alert_risk', label: 'Dis' },
-      { key: 'news_sentiment_risk', label: 'War' },
+      { key: 'news_sentiment_risk', label: 'Conflict' },
     ],
   },
   dependency: {
@@ -1164,7 +1164,7 @@ export default function OverviewRiskColumns({
         { key: 'weather_severity_risk', label: 'Weather' },
         { key: 'earthquake_risk', label: 'Earthquake' },
         { key: 'disaster_alert_risk', label: 'Disasters' },
-        { key: 'news_sentiment_risk', label: 'War' },
+        { key: 'news_sentiment_risk', label: 'Conflict' },
       ]),
     [filtered],
   )

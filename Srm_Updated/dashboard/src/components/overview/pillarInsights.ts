@@ -55,7 +55,7 @@ export function narrativeGeo(rows: SupplierRow[]): string {
   if (worst) parts.push(`Riskiest: ${worst.id} (${worst.score.toFixed(1)}).`)
 
   const kpis: string[] = []
-  if (news != null) kpis.push(`War & conflict: ${news.toFixed(1)}`)
+  if (news != null) kpis.push(`Conflict (news): ${news.toFixed(1)}`)
   if (disaster != null) kpis.push(`Disaster alerts: ${disaster.toFixed(1)}`)
   if (earthquake != null) kpis.push(`Earthquake: ${earthquake.toFixed(1)}`)
   if (weather != null) kpis.push(`Weather: ${weather.toFixed(1)}`)
